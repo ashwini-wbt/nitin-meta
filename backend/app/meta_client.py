@@ -1,0 +1,684 @@
+"""Thin async wrapper around the Meta Graph / Marketing API.
+
+Only the calls needed by this app are implemented:
+  - OAuth token exchange
+  - listing ad accounts + pages
+  - uploading an image to an ad account
+  - creating a full campaign (campaign -> ad set -> creative -> ad)
+
+All methods raise ``MetaApiError`` on a non-2xx response so routers can turn
+them into clean HTTP errors.
+"""
+from __future__ import annotations
+
+import asyncio
+import re
+from urllib.parse import parse_qs, urlparse
+from typing import Any, Optional
+
+import httpx
+
+from .config import get_settings
+from .rate_limit import (
+    backoff_with_jitter,
+    extract_retry_after,
+    is_rate_limit_error,
+    limiter,
+)
+
+# How many times to retry a request that Meta says is rate-limited.
+RATE_LIMIT_MAX_RETRIES = 4
+
+
+def normalize_drive_link(link: str) -> str:
+    """Convert common Google Drive share links into a direct-download URL.
+
+    Handles:
+      https://drive.google.com/file/d/<ID>/view?usp=sharing
+      https://drive.google.com/open?id=<ID>
+      https://drive.google.com/uc?id=<ID>
+    Any other URL is returned unchanged (treated as a direct image URL).
+    """
+    link = link.strip()
+    m = re.search(r"/file/d/([A-Za-z0-9_-]+)", link)
+    if not m:
+        m = re.search(r"[?&]id=([A-Za-z0-9_-]+)", link)
+    if m:
+        return f"https://drive.google.com/uc?export=download&id={m.group(1)}"
+    return link
+
+
+def _is_google_drive_url(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    return host == "drive.google.com" or host.endswith(".drive.google.com")
+
+
+def _guess_content_type_from_url(url: str) -> str:
+    path = (urlparse(url).path or "").lower()
+    if path.endswith(".mp4"):
+        return "video/mp4"
+    if path.endswith(".mov"):
+        return "video/quicktime"
+    if path.endswith(".webm"):
+        return "video/webm"
+    if path.endswith(".m4v"):
+        return "video/x-m4v"
+    if path.endswith(".avi"):
+        return "video/x-msvideo"
+    if path.endswith(".jpg") or path.endswith(".jpeg"):
+        return "image/jpeg"
+    if path.endswith(".png"):
+        return "image/png"
+    if path.endswith(".gif"):
+        return "image/gif"
+    return ""
+
+
+def _extract_drive_confirm_token(resp: httpx.Response) -> Optional[str]:
+    for name, value in resp.cookies.items():
+        if name.startswith("download_warning"):
+            return value
+    text = resp.text or ""
+    m = re.search(r"[?&]confirm=([0-9A-Za-z_]+)", text)
+    if m:
+        return m.group(1)
+    return None
+
+
+def _extract_drive_form_params(resp: httpx.Response) -> dict[str, str]:
+    """Extract hidden form fields from Drive's interstitial download page."""
+    text = resp.text or ""
+    params: dict[str, str] = {}
+    for key in ("id", "confirm", "uuid", "export"):
+        m = re.search(rf'name="{key}"\s+value="([^"]+)"', text)
+        if m:
+            params[key] = m.group(1)
+    if "export" not in params:
+        params["export"] = "download"
+    return params
+
+
+async def _download_from_google_drive(client: httpx.AsyncClient, url: str) -> httpx.Response:
+    first = await client.get(url)
+    if first.status_code >= 400:
+        return first
+    content_type = first.headers.get("content-type", "").split(";")[0].strip().lower()
+    if content_type and not content_type.startswith("text/html"):
+        return first
+
+    qs = parse_qs(urlparse(url).query)
+    file_id = (qs.get("id") or [None])[0]
+    token = _extract_drive_confirm_token(first)
+    if not file_id or not token:
+        return first
+    second = await client.get(
+        "https://drive.google.com/uc",
+        params={"export": "download", "id": file_id, "confirm": token},
+    )
+    second_ct = second.headers.get("content-type", "").split(";")[0].strip().lower()
+    if second_ct and not second_ct.startswith("text/html"):
+        return second
+
+    # Some Drive flows require posting the hidden form params from the HTML page.
+    form_params = _extract_drive_form_params(second if second.text else first)
+    if "id" not in form_params:
+        form_params["id"] = file_id
+    third = await client.get("https://drive.google.com/uc", params=form_params)
+    return third
+
+
+async def download_media(
+    link: str, allowed_prefixes: tuple[str, ...] = ("image/",)
+) -> tuple[bytes, str, str, str]:
+    """Download media from a (possibly Drive) link.
+
+    ``allowed_prefixes`` restricts the accepted content type, e.g. ("image/",)
+    or ("video/",). Returns (content, content_type, filename, kind) where kind
+    is "image" or "video". Raises MetaApiError on failure or type mismatch.
+    """
+    original_url = link.strip()
+    url = normalize_drive_link(original_url)
+    async with httpx.AsyncClient(timeout=180, follow_redirects=True) as client:
+        if _is_google_drive_url(url):
+            resp = await _download_from_google_drive(client, url)
+        else:
+            resp = await client.get(url)
+    if resp.status_code >= 400:
+        raise MetaApiError(
+            resp.status_code,
+            {"error": {"message": f"Could not download file from link ({resp.status_code})."}},
+        )
+
+    content_type = resp.headers.get("content-type", "").split(";")[0].strip().lower()
+    if content_type in {"application/octet-stream", "binary/octet-stream", ""}:
+        guessed = _guess_content_type_from_url(original_url) or _guess_content_type_from_url(str(resp.url))
+        if guessed:
+            content_type = guessed
+
+    if not any(content_type.startswith(p) for p in allowed_prefixes):
+        wanted = " or ".join(p.rstrip("/") for p in allowed_prefixes)
+        extra = ""
+        if _is_google_drive_url(url):
+            body = (resp.text or "").lower() if content_type.startswith("text/html") else ""
+            if "quota exceeded" in body or "too many users have viewed or downloaded" in body:
+                extra = (
+                    " Google Drive reports this file is temporarily quota-limited. "
+                    "Wait and retry, or host the file on another direct URL."
+                )
+            elif "access denied" in body or "you need access" in body:
+                extra = (
+                    " Google Drive reports access denied. Verify the file is shared as "
+                    "'Anyone with the link' (Viewer)."
+                )
+            else:
+                extra = (
+                    " Google Drive may be returning an HTML confirm/access page instead of the file. "
+                    "Ensure the file is shared as 'Anyone with the link' and retry."
+                )
+        raise MetaApiError(
+            400,
+            {"error": {"message": (
+                f"The link did not return {wanted} content (got '{content_type or 'unknown'}'). "
+                "If it's a Google Drive link, make sure sharing is set to "
+                f"'Anyone with the link' and that it points to the right file.{extra}"
+            )}},
+        )
+    kind = "video" if content_type.startswith("video/") else "image"
+    ext = content_type.split("/")[-1].replace("jpeg", "jpg").replace("quicktime", "mov")
+    return resp.content, content_type, f"creative.{ext}", kind
+
+
+async def download_image(link: str) -> tuple[bytes, str, str]:
+    """Backwards-compatible image-only download."""
+    content, content_type, filename, _ = await download_media(link, ("image/",))
+    return content, content_type, filename
+
+
+class MetaApiError(Exception):
+    def __init__(self, status_code: int, payload: Any):
+        self.status_code = status_code
+        self.payload = payload
+        message = payload
+        if isinstance(payload, dict):
+            err = payload.get("error", {})
+            message = err.get("message") or err.get("error_user_msg") or str(payload)
+        super().__init__(str(message))
+
+
+class MetaClient:
+    def __init__(self, access_token: Optional[str] = None):
+        self.settings = get_settings()
+        self.access_token = access_token
+
+    # ------------------------------------------------------------------ #
+    # low level helpers
+    # ------------------------------------------------------------------ #
+    async def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: Optional[dict] = None,
+        data: Optional[dict] = None,
+        files: Optional[dict] = None,
+        timeout: float | httpx.Timeout = 60,
+    ) -> Any:
+        """Send a request to the Meta Graph API.
+
+        Wraps the raw HTTP call in:
+          1. ``limiter.wait_if_needed()`` — proactive throttle when usage is high
+          2. Header parsing after every response, so future calls slow down
+             before Meta starts rejecting us
+          3. Retry with exponential backoff + jitter when Meta returns a
+             rate-limit error (HTTP 429/503, code 4/17/32/613, or BUC limit)
+        """
+        url = f"{self.settings.graph_base}/{path.lstrip('/')}"
+        base_params = dict(params or {})
+        if self.access_token and "access_token" not in base_params:
+            base_params["access_token"] = self.access_token
+
+        last_error: Optional[MetaApiError] = None
+
+        for attempt in range(RATE_LIMIT_MAX_RETRIES + 1):
+            await limiter.wait_if_needed()
+
+            try:
+                async with httpx.AsyncClient(timeout=timeout) as client:
+                    resp = await client.request(
+                        method, url, params=base_params, data=data, files=files
+                    )
+            except httpx.TimeoutException as exc:
+                # Network-timeouts aren't rate-limit issues; surface immediately.
+                raise MetaApiError(
+                    504,
+                    {"error": {"message": (
+                        "Network timeout while contacting Meta API. "
+                        "For video uploads, try a smaller file or retry on a stable connection."
+                    )}},
+                ) from exc
+            except httpx.HTTPError as exc:
+                raise MetaApiError(
+                    502,
+                    {"error": {"message": f"Network error while contacting Meta API: {exc!s}"}},
+                ) from exc
+
+            # Always update the limiter with whatever Meta just told us.
+            limiter.update_from_response(resp.headers)
+
+            try:
+                payload = resp.json()
+            except Exception:
+                payload = {"raw": resp.text}
+
+            if resp.status_code < 400:
+                return payload
+
+            # Decide if it's worth retrying.
+            if is_rate_limit_error(resp.status_code, payload):
+                wait = extract_retry_after(resp.status_code, payload, resp.headers)
+                if wait:
+                    limiter.note_throttle(wait)
+                if attempt < RATE_LIMIT_MAX_RETRIES:
+                    # Sleep min(wait, exponential backoff), capped so we
+                    # don't hang the request for >60s before giving up.
+                    sleep_for = wait if wait else backoff_with_jitter(attempt)
+                    await asyncio.sleep(min(sleep_for, 60.0))
+                    last_error = MetaApiError(resp.status_code, payload)
+                    continue
+                # Out of retries — fall through and raise.
+
+            raise MetaApiError(resp.status_code, payload)
+
+        # Defensive — only reachable if loop exits without return/raise.
+        if last_error:
+            raise last_error
+        raise MetaApiError(
+            502, {"error": {"message": "Meta API: retry loop exited unexpectedly."}}
+        )
+
+    async def _get_all_pages(
+        self,
+        path: str,
+        *,
+        params: Optional[dict] = None,
+        data_key: str = "data",
+    ) -> list[dict]:
+        items: list[dict] = []
+        base_params = dict(params or {})
+        after: Optional[str] = None
+
+        while True:
+            page_params = dict(base_params)
+            if after:
+                page_params["after"] = after
+            payload = await self._request("GET", path, params=page_params)
+            batch = payload.get(data_key, []) if isinstance(payload, dict) else []
+            if isinstance(batch, list):
+                items.extend(batch)
+
+            paging = payload.get("paging", {}) if isinstance(payload, dict) else {}
+            cursors = paging.get("cursors", {}) if isinstance(paging, dict) else {}
+            after = cursors.get("after") if isinstance(cursors, dict) else None
+            if not after or not batch:
+                break
+
+        return items
+
+    # ------------------------------------------------------------------ #
+    # OAuth
+    # ------------------------------------------------------------------ #
+    async def exchange_code_for_token(self, code: str) -> dict:
+        """Exchange an OAuth ``code`` for a short-lived access token."""
+        return await self._request(
+            "GET",
+            "oauth/access_token",
+            params={
+                "client_id": self.settings.meta_app_id,
+                "client_secret": self.settings.meta_app_secret,
+                "redirect_uri": self.settings.meta_redirect_uri,
+                "code": code,
+            },
+        )
+
+    async def exchange_for_long_lived_token(self, short_token: str) -> dict:
+        """Trade a short-lived token for a ~60 day long-lived token."""
+        return await self._request(
+            "GET",
+            "oauth/access_token",
+            params={
+                "grant_type": "fb_exchange_token",
+                "client_id": self.settings.meta_app_id,
+                "client_secret": self.settings.meta_app_secret,
+                "fb_exchange_token": short_token,
+            },
+        )
+
+    async def get_me(self) -> dict:
+        return await self._request("GET", "me", params={"fields": "id,name"})
+
+    # ------------------------------------------------------------------ #
+    # accounts & pages
+    # ------------------------------------------------------------------ #
+    async def list_ad_accounts(self) -> list[dict]:
+        result = await self._request(
+            "GET",
+            "me/adaccounts",
+            params={
+                "fields": "id,account_id,name,account_status,currency,"
+                "timezone_name,business{id,name}",
+                "limit": 200,
+            },
+        )
+        return result.get("data", [])
+
+    async def list_pages(self) -> list[dict]:
+        result = await self._request(
+            "GET",
+            "me/accounts",
+            params={"fields": "id,name,access_token", "limit": 200},
+        )
+        return result.get("data", [])
+
+    async def list_campaigns(self, ad_account_id: str) -> list[dict]:
+        act = _normalize_account(ad_account_id)
+        return await self._get_all_pages(
+            f"{act}/campaigns",
+            params={"fields": "id,name,objective,status", "limit": 200},
+        )
+
+    async def list_ad_sets(self, campaign_id: str) -> list[dict]:
+        return await self._get_all_pages(
+            f"{campaign_id}/adsets",
+            params={"fields": "id,name,status", "limit": 500},
+        )
+
+    # ------------------------------------------------------------------ #
+    # media upload
+    # ------------------------------------------------------------------ #
+    async def upload_image(
+        self, ad_account_id: str, filename: str, content: bytes, content_type: str
+    ) -> dict:
+        """Upload an image. Returns a dict keyed by filename containing the
+        ``hash`` you reference when building a creative."""
+        act = _normalize_account(ad_account_id)
+        result = await self._request(
+            "POST",
+            f"{act}/adimages",
+            files={"filename": (filename, content, content_type)},
+        )
+        images = result.get("images", {})
+        # Graph returns the file keyed by the uploaded filename; normalize it.
+        first = next(iter(images.values()), {}) if images else {}
+        return {"hash": first.get("hash"), "raw": result}
+
+    async def upload_video(
+        self, ad_account_id: str, filename: str, content: bytes, content_type: str
+    ) -> dict:
+        """Upload a video. Returns the Graph response containing the video ``id``.
+        Note: Meta processes videos asynchronously, so the id is usable only
+        after ``wait_for_video`` reports it ready."""
+        act = _normalize_account(ad_account_id)
+        return await self._request(
+            "POST",
+            f"{act}/advideos",
+            files={"source": (filename, content, content_type)},
+            timeout=httpx.Timeout(connect=30.0, read=120.0, write=600.0, pool=60.0),
+        )
+
+    async def get_video_status(self, video_id: str) -> str:
+        """Return the video processing status: 'ready', 'processing', or 'error'."""
+        result = await self._request("GET", video_id, params={"fields": "status"})
+        return (result.get("status") or {}).get("video_status", "processing")
+
+    async def wait_for_video(
+        self, video_id: str, *, max_wait_seconds: int = 120
+    ) -> None:
+        """Poll until the uploaded video finishes processing.
+
+        Uses progressive backoff (5s, 5s, 10s, 15s, …) so a long-encoding
+        video doesn't burn through the rate-limit budget. ``_request`` itself
+        also throttles when usage gets high.
+        """
+        waited = 0
+        attempt = 0
+        while waited < max_wait_seconds:
+            status = await self.get_video_status(video_id)
+            if status == "ready":
+                return
+            if status == "error":
+                raise MetaApiError(502, {"error": {"message": "Meta failed to process the video."}})
+            # 5, 5, 10, 15, 20, 20… capped at 20.
+            interval = min(20, 5 * max(1, attempt))
+            await asyncio.sleep(interval)
+            waited += interval
+            attempt += 1
+        raise MetaApiError(
+            504,
+            {"error": {"message": (
+                "Video is still processing on Meta's side after "
+                f"{max_wait_seconds}s. Try again, or use a smaller/shorter video."
+            )}},
+        )
+
+    async def get_video_thumbnail_url(self, video_id: str) -> Optional[str]:
+        """Return a thumbnail image URL for a processed video (preferred if any)."""
+        result = await self._request(
+            "GET", f"{video_id}/thumbnails", params={"fields": "uri,is_preferred"}
+        )
+        thumbs = result.get("data", [])
+        if not thumbs:
+            return None
+        preferred = next((t for t in thumbs if t.get("is_preferred")), thumbs[0])
+        return preferred.get("uri")
+
+    # ------------------------------------------------------------------ #
+    # campaign creation
+    # ------------------------------------------------------------------ #
+    async def create_campaign(
+        self,
+        ad_account_id: str,
+        name: str,
+        objective: str,
+        status: str = "PAUSED",
+        special_ad_categories: Optional[list[str]] = None,
+        is_adset_budget_sharing_enabled: bool = False,
+    ) -> dict:
+        act = _normalize_account(ad_account_id)
+        return await self._request(
+            "POST",
+            f"{act}/campaigns",
+            data={
+                "name": name,
+                "objective": objective,
+                "status": status,
+                "special_ad_categories": _json_list(special_ad_categories or []),
+                "is_adset_budget_sharing_enabled": is_adset_budget_sharing_enabled,
+            },
+        )
+
+    async def create_ad_set(
+        self,
+        ad_account_id: str,
+        name: str,
+        campaign_id: str,
+        daily_budget_minor: int,
+        optimization_goal: str,
+        billing_event: str,
+        targeting: dict,
+        status: str = "PAUSED",
+        bid_strategy: str = "LOWEST_COST_WITHOUT_CAP",
+        bid_amount: Optional[int] = None,
+    ) -> dict:
+        import json
+
+        act = _normalize_account(ad_account_id)
+        data = {
+            "name": name,
+            "campaign_id": campaign_id,
+            "daily_budget": daily_budget_minor,
+            "optimization_goal": optimization_goal,
+            "billing_event": billing_event,
+            "targeting": json.dumps(targeting),
+            "status": status,
+            "bid_strategy": bid_strategy,
+        }
+        if bid_amount is not None:
+            data["bid_amount"] = bid_amount
+        return await self._request("POST", f"{act}/adsets", data=data)
+
+    async def create_creative(
+        self,
+        ad_account_id: str,
+        name: str,
+        page_id: str,
+        message: str,
+        link: str,
+        image_hash: str,
+        headline: Optional[str] = None,
+        description: Optional[str] = None,
+        call_to_action_type: Optional[str] = None,
+    ) -> dict:
+        import json
+
+        act = _normalize_account(ad_account_id)
+        link_data: dict[str, Any] = {
+            "message": message,
+            "link": link,
+            "image_hash": image_hash,
+        }
+        if headline:
+            link_data["name"] = headline
+        if description:
+            link_data["description"] = description
+        if call_to_action_type:
+            link_data["call_to_action"] = {
+                "type": call_to_action_type,
+                "value": {"link": link},
+            }
+
+        object_story_spec = {"page_id": page_id, "link_data": link_data}
+        return await self._request(
+            "POST",
+            f"{act}/adcreatives",
+            data={
+                "name": name,
+                "object_story_spec": json.dumps(object_story_spec),
+            },
+        )
+
+    async def create_video_creative(
+        self,
+        ad_account_id: str,
+        name: str,
+        page_id: str,
+        message: str,
+        link: str,
+        video_id: str,
+        thumbnail_url: str,
+        headline: Optional[str] = None,
+        description: Optional[str] = None,
+        call_to_action_type: Optional[str] = None,
+    ) -> dict:
+        import json
+
+        act = _normalize_account(ad_account_id)
+        video_data: dict[str, Any] = {
+            "video_id": video_id,
+            "message": message,
+            "image_url": thumbnail_url,
+        }
+        if headline:
+            video_data["title"] = headline
+        if description:
+            video_data["link_description"] = description
+        # A video ad needs a destination; the CTA carries the link.
+        video_data["call_to_action"] = {
+            "type": call_to_action_type or "LEARN_MORE",
+            "value": {"link": link},
+        }
+
+        object_story_spec = {"page_id": page_id, "video_data": video_data}
+        return await self._request(
+            "POST",
+            f"{act}/adcreatives",
+            data={"name": name, "object_story_spec": json.dumps(object_story_spec)},
+        )
+
+    async def create_carousel_creative(
+        self,
+        ad_account_id: str,
+        name: str,
+        page_id: str,
+        message: str,
+        link: str,
+        image_hashes: list[str],
+        headline: Optional[str] = None,
+        description: Optional[str] = None,
+        call_to_action_type: Optional[str] = None,
+    ) -> dict:
+        import json
+
+        act = _normalize_account(ad_account_id)
+        child_attachments: list[dict[str, Any]] = []
+        for h in image_hashes:
+            card: dict[str, Any] = {"link": link, "image_hash": h}
+            if headline:
+                card["name"] = headline
+            if description:
+                card["description"] = description
+            if call_to_action_type:
+                card["call_to_action"] = {
+                    "type": call_to_action_type,
+                    "value": {"link": link},
+                }
+            child_attachments.append(card)
+
+        link_data: dict[str, Any] = {
+            "message": message,
+            "link": link,
+            "child_attachments": child_attachments,
+            "multi_share_optimized": True,
+            "multi_share_end_card": True,
+        }
+        object_story_spec = {"page_id": page_id, "link_data": link_data}
+        return await self._request(
+            "POST",
+            f"{act}/adcreatives",
+            data={"name": name, "object_story_spec": json.dumps(object_story_spec)},
+        )
+
+    async def create_ad(
+        self,
+        ad_account_id: str,
+        name: str,
+        adset_id: str,
+        creative_id: str,
+        status: str = "PAUSED",
+    ) -> dict:
+        import json
+
+        act = _normalize_account(ad_account_id)
+        return await self._request(
+            "POST",
+            f"{act}/ads",
+            data={
+                "name": name,
+                "adset_id": adset_id,
+                "creative": json.dumps({"creative_id": creative_id}),
+                "status": status,
+            },
+        )
+
+
+def _normalize_account(ad_account_id: str) -> str:
+    """Ensure the account id is prefixed with ``act_``."""
+    ad_account_id = ad_account_id.strip()
+    if ad_account_id.startswith("act_"):
+        return ad_account_id
+    return f"act_{ad_account_id}"
+
+
+def _json_list(values: list[str]) -> str:
+    import json
+
+    return json.dumps(values)

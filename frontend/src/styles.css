@@ -1,0 +1,300 @@
+:root {
+  --bg: #f0f2f5;
+  --card: #ffffff;
+  --border: #dddfe2;
+  --text: #1c1e21;
+  --muted: #65676b;
+  --brand: #1877f2;
+  --brand-dark: #166fe5;
+  --danger: #d93025;
+  --success: #1e7e34;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica,
+    Arial, sans-serif;
+  background: var(--bg);
+  color: var(--text);
+}
+
+.app {
+  max-width: 760px;
+  margin: 0 auto;
+  padding: 24px 16px 64px;
+}
+
+.topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 20px;
+}
+
+.topbar h1 {
+  font-size: 20px;
+  margin: 0;
+}
+
+.card {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 20px;
+  margin-bottom: 18px;
+}
+
+.card h2 {
+  font-size: 16px;
+  margin: 0 0 14px;
+}
+
+label {
+  display: block;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--muted);
+  margin: 12px 0 4px;
+}
+
+input,
+select,
+textarea {
+  width: 100%;
+  padding: 9px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 14px;
+  font-family: inherit;
+}
+
+textarea {
+  resize: vertical;
+  min-height: 70px;
+}
+
+.row {
+  display: flex;
+  gap: 12px;
+}
+
+.row > div {
+  flex: 1;
+}
+
+button {
+  cursor: pointer;
+  border: none;
+  border-radius: 6px;
+  font-size: 15px;
+  font-weight: 600;
+  padding: 10px 16px;
+}
+
+.btn-primary {
+  background: var(--brand);
+  color: #fff;
+}
+
+.btn-primary:hover {
+  background: var(--brand-dark);
+}
+
+.btn-primary:disabled {
+  background: #9cc3f5;
+  cursor: not-allowed;
+}
+
+.btn-ghost {
+  background: transparent;
+  color: var(--brand);
+  border: 1px solid var(--border);
+}
+
+.muted {
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.alert {
+  border-radius: 6px;
+  padding: 10px 12px;
+  font-size: 14px;
+  margin-bottom: 14px;
+}
+
+.alert-error {
+  background: #fdecea;
+  color: var(--danger);
+  border: 1px solid #f5c6c2;
+}
+
+.alert-success {
+  background: #e6f4ea;
+  color: var(--success);
+  border: 1px solid #b7dfc1;
+}
+
+.alert-info {
+  background: #e7f3ff;
+  color: var(--brand-dark);
+  border: 1px solid #bcdcff;
+}
+
+.center {
+  text-align: center;
+  padding: 60px 0;
+}
+
+.thumb {
+  max-width: 160px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  margin-top: 8px;
+}
+
+.pill {
+  display: inline-block;
+  font-size: 11px;
+  background: #eef0f2;
+  border-radius: 999px;
+  padding: 2px 8px;
+  margin-left: 8px;
+  color: var(--muted);
+}
+
+code {
+  background: #eef0f2;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 12px;
+}
+
+table.tracker {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+table.tracker th,
+table.tracker td {
+  text-align: left;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+  white-space: nowrap;
+}
+
+table.tracker th {
+  color: var(--muted);
+  font-weight: 600;
+}
+
+/* ------------------------------------------------------------------ *
+ * Finder-style columns (used by Onboarding progress + Calendar tab)
+ * ------------------------------------------------------------------ */
+.finder {
+  display: flex;
+  gap: 0;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--card);
+  overflow: hidden;
+  height: 340px;
+}
+
+.finder-col {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  border-right: 1px solid var(--border);
+  min-width: 0;
+}
+
+.finder-col:last-child {
+  border-right: none;
+}
+
+.finder-col-header {
+  padding: 8px 12px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+  background: #f7f8fa;
+  border-bottom: 1px solid var(--border);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  display: flex;
+  justify-content: space-between;
+  flex-shrink: 0;
+}
+
+.finder-col-body {
+  overflow-y: auto;
+  flex: 1;
+}
+
+.finder-row {
+  display: flex;
+  flex-direction: column;
+  padding: 8px 12px;
+  border-bottom: 1px solid #f0f1f3;
+  cursor: pointer;
+  font-size: 13px;
+  line-height: 1.3;
+}
+
+.finder-row:hover {
+  background: #f4f7fb;
+}
+
+.finder-row.selected {
+  background: var(--brand);
+  color: #fff;
+}
+
+.finder-row.selected .muted {
+  color: rgba(255, 255, 255, 0.85);
+}
+
+.finder-row.selected code {
+  background: rgba(255, 255, 255, 0.18);
+  color: #fff;
+}
+
+.finder-row-title {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.finder-row .muted {
+  font-size: 11px;
+  margin-top: 2px;
+}
+
+.finder-empty {
+  padding: 24px 16px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.finder-pulse {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--brand);
+  margin-right: 6px;
+  animation: finder-pulse 1.2s infinite;
+}
+
+@keyframes finder-pulse {
+  0%, 100% { opacity: 0.4; transform: scale(1); }
+  50%      { opacity: 1;   transform: scale(1.4); }
+}

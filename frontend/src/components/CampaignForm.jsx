@@ -1,0 +1,325 @@
+import React, { useEffect, useState } from "react";
+import { api } from "../api";
+
+const FORMATS = ["Image", "Video", "Carousel"];
+const LIVE_STATUSES = ["Paused", "Live"]; // Paused -> PAUSED, Live -> ACTIVE
+const CTA_TYPES = [
+  "LEARN_MORE", "SHOP_NOW", "SIGN_UP", "SUBSCRIBE",
+  "DOWNLOAD", "GET_OFFER", "CONTACT_US",
+];
+const DEV_DRAFT_STORAGE_KEY = "campaign-form-dev-draft-v2";
+const TRANSIENT_STATES = [
+  "Submitting request…",
+  "Downloading media from link…",
+  "Uploading media to Meta…",
+  "Waiting for video processing…",
+  "Creating creative + ad in the day's ad set…",
+];
+
+const today = () => new Date().toISOString().slice(0, 10);
+
+const initialForm = {
+  ad_name: "",
+  date: today(),
+  product: "",
+  format: "Image",
+  source: "",
+  primary_text: "",
+  headline: "",
+  landing_page_url: "",
+  file_drive_link: "",
+  live_status: "Paused",
+  call_to_action_type: "LEARN_MORE",
+};
+
+export default function CampaignForm({ account }) {
+  const [form, setForm] = useState(() => {
+    if (!import.meta.env.DEV) return initialForm;
+    try {
+      const raw = localStorage.getItem(DEV_DRAFT_STORAGE_KEY);
+      if (!raw) return initialForm;
+      const parsed = JSON.parse(raw);
+      return { ...initialForm, ...(parsed?.form || {}) };
+    } catch (_) {
+      return initialForm;
+    }
+  });
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(null);
+  const [result, setResult] = useState(null);
+  const [records, setRecords] = useState([]);
+  const [uploadStateIndex, setUploadStateIndex] = useState(0);
+  const [preview, setPreview] = useState(null);
+  const [previewError, setPreviewError] = useState("");
+
+  useEffect(() => {
+    if (!import.meta.env.DEV) return;
+    localStorage.setItem(DEV_DRAFT_STORAGE_KEY, JSON.stringify({ form }));
+  }, [form]);
+
+  useEffect(() => {
+    if (!busy) { setUploadStateIndex(0); return; }
+    const id = setInterval(() => {
+      setUploadStateIndex((idx) => Math.min(idx + 1, TRANSIENT_STATES.length - 1));
+    }, 3000);
+    return () => clearInterval(id);
+  }, [busy]);
+
+  const loadUploads = async () => {
+    try { setRecords(await api.uploads()); } catch (_) { /* ignore */ }
+  };
+  useEffect(() => { loadUploads(); }, []);
+
+  // Live routing preview — refetch on date/account change.
+  useEffect(() => {
+    if (!account?.id || !form.date) {
+      setPreview(null);
+      setPreviewError("");
+      return;
+    }
+    let cancelled = false;
+    setPreviewError("");
+    api
+      .previewRoute({ ad_account_id: account.id, date: form.date })
+      .then((p) => { if (!cancelled) setPreview(p); })
+      .catch((e) => {
+        if (cancelled) return;
+        setPreview(null);
+        setPreviewError(e.message);
+      });
+    return () => { cancelled = true; };
+  }, [account?.id, form.date]);
+
+  const set = (k) => (e) => setForm({ ...form, [k]: e.target.value });
+
+  const submit = async (e) => {
+    e.preventDefault();
+    setError(null);
+    setResult(null);
+    if (!account) return setError({ message: "Please select an ad account." });
+    if (!preview) {
+      return setError({
+        message: previewError || "Pick a date that's inside the pre-built calendar.",
+      });
+    }
+
+    setBusy(true);
+    try {
+      const payload = {
+        ad_account_id: account.id,
+        ad_name: form.ad_name,
+        date: form.date,
+        product: form.product || null,
+        format: form.format,
+        source: form.source || null,
+        primary_text: form.primary_text,
+        headline: form.headline || null,
+        landing_page_url: form.landing_page_url,
+        file_drive_link: form.file_drive_link,
+        live_status: form.live_status,
+        call_to_action_type: form.call_to_action_type,
+      };
+      const res = await api.uploadCampaign(payload);
+      setResult(res);
+      loadUploads();
+    } catch (err) {
+      setError({
+        message: err.message || "Upload failed.",
+        stage: err?.detail?.stage || null,
+        functionName: err?.detail?.function || null,
+        metaError: err?.detail?.meta_error || null,
+        context: err?.detail?.context || null,
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <>
+      <form onSubmit={submit}>
+        <div className="card">
+          <h2>
+            New ad <span className="pill">{account?.currency || ""}</span>
+          </h2>
+          <p className="muted">
+            Uploading to <strong>{account?.name || account?.id}</strong>.
+            Campaign + ad set are picked automatically from the date.
+          </p>
+
+          <div className="row">
+            <div>
+              <label>Ad Name</label>
+              <input value={form.ad_name} onChange={set("ad_name")} required />
+            </div>
+            <div>
+              <label>Date</label>
+              <input type="date" value={form.date} onChange={set("date")} required />
+            </div>
+          </div>
+
+          {preview && (
+            <div className="alert alert-info" style={{ marginTop: 4 }}>
+              Will go to <strong>Campaign:</strong>{" "}
+              <code>{preview.campaign_name}</code>{" "}→{" "}
+              <strong>Ad set:</strong> <code>{preview.adset_name}</code>
+              <div className="muted" style={{ marginTop: 4 }}>
+                campaign_id <code>{preview.campaign_id}</code> · adset_id{" "}
+                <code>{preview.adset_id}</code>
+              </div>
+            </div>
+          )}
+          {previewError && !preview && (
+            <div className="alert alert-error" style={{ marginTop: 4 }}>
+              {previewError}
+            </div>
+          )}
+
+          <div className="row">
+            <div>
+              <label>Format</label>
+              <select value={form.format} onChange={set("format")}>
+                {FORMATS.map((f) => <option key={f}>{f}</option>)}
+              </select>
+            </div>
+            <div>
+              <label>Call to action</label>
+              <select value={form.call_to_action_type} onChange={set("call_to_action_type")}>
+                {CTA_TYPES.map((c) => <option key={c}>{c}</option>)}
+              </select>
+            </div>
+          </div>
+
+          <div className="row">
+            <div>
+              <label>Product</label>
+              <input value={form.product} onChange={set("product")} placeholder="e.g. Pro Plan" />
+            </div>
+            <div>
+              <label>Source</label>
+              <input value={form.source} onChange={set("source")} placeholder="e.g. designer / agency" />
+            </div>
+          </div>
+
+          <label>Primary Text</label>
+          <textarea value={form.primary_text} onChange={set("primary_text")} required />
+
+          <label>Headline</label>
+          <input value={form.headline} onChange={set("headline")} />
+
+          <label>Landing Page URL</label>
+          <input
+            type="url"
+            value={form.landing_page_url}
+            onChange={set("landing_page_url")}
+            placeholder="https://example.com/offer"
+            required
+          />
+
+          <label>
+            File Drive Link{" "}
+            {form.format === "Carousel" ? "(2–10 image links)" :
+             form.format === "Video"    ? "(video)" : "(image)"}
+          </label>
+          {form.format === "Carousel" ? (
+            <textarea
+              value={form.file_drive_link}
+              onChange={set("file_drive_link")}
+              placeholder={"One image link per line:\nhttps://drive.google.com/file/d/AAA/view\nhttps://drive.google.com/file/d/BBB/view"}
+              required
+            />
+          ) : (
+            <input
+              type="url"
+              value={form.file_drive_link}
+              onChange={set("file_drive_link")}
+              placeholder={form.format === "Video"
+                ? "https://drive.google.com/file/d/.../view  (a video file)"
+                : "https://drive.google.com/file/d/.../view"}
+              required
+            />
+          )}
+          <p className="muted">
+            Google Drive links must be shared as <strong>"Anyone with the link."</strong>{" "}
+            Direct file URLs also work.
+          </p>
+
+          <label>Live Status</label>
+          <select value={form.live_status} onChange={set("live_status")}>
+            {LIVE_STATUSES.map((s) => <option key={s}>{s}</option>)}
+          </select>
+          <p className="muted">
+            "Paused" creates the ad without spending. "Live" sets it ACTIVE immediately.
+          </p>
+        </div>
+
+        <div className="card">
+          {busy && (
+            <div className="alert alert-info">
+              <strong>In progress:</strong> {TRANSIENT_STATES[uploadStateIndex]}
+            </div>
+          )}
+          {error && (
+            <div className="alert alert-error">
+              <div>{error.message}</div>
+              {(error.stage || error.functionName) && (
+                <div className="muted" style={{ marginTop: 6 }}>
+                  Stage: <code>{error.stage || "unknown"}</code> · Function:{" "}
+                  <code>{error.functionName || "unknown"}</code>
+                </div>
+              )}
+              {error.metaError && (
+                <div className="muted" style={{ marginTop: 6 }}>
+                  Meta: <code>{JSON.stringify(error.metaError)}</code>
+                </div>
+              )}
+            </div>
+          )}
+          {result && (
+            <div className="alert alert-success">
+              <strong>Uploaded.</strong> {result.message}
+              <div className="muted" style={{ marginTop: 6 }}>
+                Campaign <code>{result.campaign_id}</code> · Ad set{" "}
+                <code>{result.adset_id}</code> · Ad <code>{result.ad_id}</code>
+              </div>
+            </div>
+          )}
+          <button className="btn-primary" type="submit" disabled={busy || !preview}>
+            {busy ? "Uploading to Meta…" : "Upload to ad set"}
+          </button>
+        </div>
+      </form>
+
+      {records.length > 0 && (
+        <div className="card">
+          <h2>Recent uploads (this session)</h2>
+          <div style={{ overflowX: "auto" }}>
+            <table className="tracker">
+              <thead>
+                <tr>
+                  <th>Ad Name</th><th>Date</th><th>Product</th><th>Format</th>
+                  <th>Source</th><th>Status</th><th>Campaign</th><th>Ad set</th><th>Ad ID</th>
+                </tr>
+              </thead>
+              <tbody>
+                {records.map((r, i) => (
+                  <tr key={i}>
+                    <td>{r.ad_name}</td>
+                    <td>{r.date || "—"}</td>
+                    <td>{r.product || "—"}</td>
+                    <td>{r.format}</td>
+                    <td>{r.source || "—"}</td>
+                    <td>{r.live_status}</td>
+                    <td><code>{r.campaign_id}</code></td>
+                    <td><code>{r.adset_id}</code></td>
+                    <td><code>{r.ad_id}</code></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+    </>
+  );
+}
