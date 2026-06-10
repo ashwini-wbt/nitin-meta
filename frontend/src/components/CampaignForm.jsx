@@ -63,9 +63,15 @@ export default function CampaignForm({ account }) {
   const [bulkText, setBulkText] = useState("");
   const [bulkQueue, setBulkQueue] = useState([]);
   const [bulkUploading, setBulkUploading] = useState(false);
+  const [rateLimit, setRateLimit] = useState(null);
   const [batchId, setBatchId] = useState(null);
   const [uploadStateIndex, setUploadStateIndex] = useState(0);
 
+  const [fallbackPixelId, setFallbackPixelId] = useState(() => localStorage.getItem("fallback_pixel_id") || "");
+  const handleFallbackPixelChange = (e) => {
+    setFallbackPixelId(e.target.value);
+    localStorage.setItem("fallback_pixel_id", e.target.value);
+  };
   useEffect(() => {
     if (!import.meta.env.DEV) return;
     localStorage.setItem(DEV_DRAFT_STORAGE_KEY, JSON.stringify({ form }));
@@ -113,6 +119,10 @@ export default function CampaignForm({ account }) {
       try {
         const data = await api.getBulkStatus(batchId);
         if (!data || !data.jobs) return;
+        
+        if (data.rate_limit) {
+          setRateLimit(data.rate_limit);
+        }
         
         setBulkQueue((prevQueue) => {
           return prevQueue.map((ad, i) => {
@@ -259,6 +269,7 @@ export default function CampaignForm({ account }) {
       landing_page_url: ad.landing_page_url,
       file_drive_link: ad.file_drive_link,
       live_status: "Paused", 
+      fallback_pixel_id: fallbackPixelId,
     }));
     
     try {
@@ -294,6 +305,7 @@ export default function CampaignForm({ account }) {
         file_drive_link: form.file_drive_link,
         live_status: form.live_status,
         call_to_action_type: form.call_to_action_type,
+        fallback_pixel_id: fallbackPixelId,
       };
 
       if (form.format === "Carousel") {
@@ -315,8 +327,31 @@ export default function CampaignForm({ account }) {
 
   if (!account) return null;
 
+  const bulkStats = {
+    total: bulkQueue.length,
+    done: bulkQueue.filter(ad => ad.status === 'Done').length,
+    error: bulkQueue.filter(ad => ad.status === 'Error').length,
+    pending: bulkQueue.filter(ad => ad.status === 'Pending' || ad.status === 'Uploading...').length,
+  };
+
   return (
     <>
+      <div className="card" style={{ marginBottom: "20px", padding: "15px", backgroundColor: "#f9f9f9", border: "1px solid #ddd" }}>
+        <h4 style={{ margin: "0 0 10px 0", fontSize: "14px" }}>Tracking Pixel Settings</h4>
+        <p className="muted" style={{ margin: "0 0 10px 0", fontSize: "12px" }}>
+          The backend will auto-fetch your Pixel. If it fails (Tracking Pixel Required error), it will fallback to this ID.
+        </p>
+        <div>
+          <input 
+            type="text" 
+            value={fallbackPixelId} 
+            onChange={handleFallbackPixelChange} 
+            placeholder="Default Pixel ID (Optional)"
+            style={{ width: "250px" }}
+          />
+        </div>
+      </div>
+
       <div style={{ marginBottom: "20px", display: "flex", gap: "10px" }}>
         <button 
           className={activeTab === "single" ? "btn-primary" : "btn-secondary"} 
@@ -523,15 +558,52 @@ export default function CampaignForm({ account }) {
 
           {/* RIGHT SIDE: LIVE TRACKER */}
           <div className="card" style={{ flex: '2 1 500px' }}>
-            <h2>Live Upload Tracker</h2>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>
+              <h2>Live Upload Tracker</h2>
+              {rateLimit && (
+                <div style={{
+                  padding: '4px 8px', 
+                  borderRadius: '4px', 
+                  fontSize: '0.85em',
+                  fontWeight: 'bold',
+                  backgroundColor: rateLimit.forced_wait_seconds > 0 ? '#ffcccc' : 
+                                   rateLimit.app_score >= 85 ? '#fff3cd' : '#d4edda',
+                  color: rateLimit.forced_wait_seconds > 0 ? '#cc0000' : 
+                         rateLimit.app_score >= 85 ? '#856404' : '#155724',
+                }}>
+                  Meta API: {rateLimit.app_score}% 
+                  {rateLimit.forced_wait_seconds > 0 && ` (Paused: ${Math.ceil(rateLimit.forced_wait_seconds)}s)`}
+                </div>
+              )}
+            </div>
+
+            {bulkQueue.length > 0 && (
+              <div style={{ display: 'flex', gap: '10px', marginBottom: '16px', fontSize: '0.9em' }}>
+                <span style={{ background: '#f1f5f9', padding: '4px 10px', borderRadius: '12px', fontWeight: '600' }}>
+                  Total: {bulkStats.total}
+                </span>
+                <span style={{ background: '#ecfdf5', color: '#10b981', padding: '4px 10px', borderRadius: '12px', fontWeight: '600' }}>
+                  ✅ Done: {bulkStats.done}
+                </span>
+                <span style={{ background: '#fef2f2', color: '#ef4444', padding: '4px 10px', borderRadius: '12px', fontWeight: '600' }}>
+                  ❌ Error: {bulkStats.error}
+                </span>
+                <span style={{ background: '#fffbeb', color: '#d97706', padding: '4px 10px', borderRadius: '12px', fontWeight: '600' }}>
+                  ⏳ Pending: {bulkStats.pending}
+                </span>
+              </div>
+            )}
+
             {bulkUploading && <p className="muted" style={{color: '#0066cc'}}>⏳ Ping: {TRANSIENT_STATES[uploadStateIndex]}</p>}
             
             {bulkQueue.length === 0 ? (
               <p className="muted">No ads parsed yet. Paste data on the left to begin.</p>
             ) : (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', maxHeight: '600px', overflowY: 'auto', paddingRight: '10px' }}>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', maxHeight: '280px', overflowY: 'auto', paddingRight: '10px' }}>
                 {bulkQueue.map((ad, i) => (
-                  <div key={i} style={{ 
+                  <div 
+                    key={i} 
+                    style={{ 
                     display: 'flex', 
                     flexDirection: 'column',
                     padding: '12px',
@@ -575,7 +647,7 @@ export default function CampaignForm({ account }) {
       {records.length > 0 && (
         <div className="card">
           <h2>Recent uploads (this session)</h2>
-          <div style={{ overflowX: "auto" }}>
+          <div className="table-responsive">
             <table className="tracker">
               <thead>
                 <tr>

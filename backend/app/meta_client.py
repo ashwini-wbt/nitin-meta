@@ -40,16 +40,18 @@ def normalize_drive_link(link: str) -> str:
     Any other URL is returned unchanged (treated as a direct image URL).
     """
     link = link.strip()
+    link = link.strip()
+    # If it's already an API link, return it
     if "www.googleapis.com" in link:
-        return link
-        
+        # Actually we shouldn't use googleapis for download, so let's convert it back
+        m = re.search(r"files/([A-Za-z0-9_-]+)", link)
+        if m:
+            return f"https://drive.google.com/uc?export=download&id={m.group(1)}"
+            
     m = re.search(r"/file/d/([A-Za-z0-9_-]+)", link)
     if not m:
         m = re.search(r"[?&]id=([A-Za-z0-9_-]+)", link)
     if m:
-        api_key = get_settings().google_drive_api_key
-        if api_key:
-            return f"https://www.googleapis.com/drive/v3/files/{m.group(1)}?alt=media&key={api_key}"
         return f"https://drive.google.com/uc?export=download&id={m.group(1)}"
     return link
 
@@ -115,6 +117,11 @@ async def _download_from_google_drive(client: httpx.AsyncClient, url: str) -> ht
     qs = parse_qs(urlparse(url).query)
     file_id = (qs.get("id") or [None])[0]
     token = _extract_drive_confirm_token(first)
+    if not token:
+        # Try extracting from hidden HTML form fields (Google's new virus scan page format)
+        form_params = _extract_drive_form_params(first)
+        token = form_params.get("confirm")
+        
     if not file_id or not token:
         return first
     second = await client.get(
@@ -133,65 +140,178 @@ async def _download_from_google_drive(client: httpx.AsyncClient, url: str) -> ht
     return third
 
 
+from urllib.parse import parse_qs, urlparse
+
+def _extract_drive_confirm_token(resp: httpx.Response) -> Optional[str]:
+    for cookie_name, cookie_value in resp.cookies.items():
+        if cookie_name.startswith("download_warning"):
+            return cookie_value
+    return None
+
+def _extract_drive_form_params(resp: httpx.Response) -> dict:
+    import re
+    params = {}
+    if not resp.text:
+        return params
+    form_match = re.search(r'<form\s+[^>]*id="download-form"[^>]*>(.*?)</form>', resp.text, re.IGNORECASE | re.DOTALL)
+    if form_match:
+        inputs = re.findall(r'<input\s+type="hidden"\s+name="([^"]+)"\s+value="([^"]+)"', form_match.group(1), re.IGNORECASE)
+        for name, value in inputs:
+            params[name] = value
+    return params
+
+async def _download_from_google_drive(client: httpx.AsyncClient, url: str) -> httpx.Response:
+    first = await client.get(url)
+    if first.status_code >= 400:
+        return first
+    content_type = first.headers.get("content-type", "").split(";")[0].strip().lower()
+    if content_type and not content_type.startswith("text/html"):
+        return first
+
+    qs = parse_qs(urlparse(url).query)
+    file_id = (qs.get("id") or [None])[0]
+    token = _extract_drive_confirm_token(first)
+    if not token:
+        form_params = _extract_drive_form_params(first)
+        token = form_params.get("confirm")
+        
+    if not file_id or not token:
+        return first
+    second = await client.get(
+        "https://drive.google.com/uc",
+        params={"export": "download", "id": file_id, "confirm": token},
+    )
+    second_ct = second.headers.get("content-type", "").split(";")[0].strip().lower()
+    if second_ct and not second_ct.startswith("text/html"):
+        return second
+
+    form_params = _extract_drive_form_params(second if second.text else first)
+    if "id" not in form_params:
+        form_params["id"] = file_id
+    third = await client.get("https://drive.google.com/uc", params=form_params)
+    return third
+
 async def download_media(
     link: str, allowed_prefixes: tuple[str, ...] = ("image/",)
 ) -> tuple[bytes, str, str, str]:
-    """Download media from a (possibly Drive) link.
+    """Download media from a (possibly Drive) link using gdown for robust bypass.
 
-    ``allowed_prefixes`` restricts the accepted content type, e.g. ("image/",)
-    or ("video/",). Returns (content, content_type, filename, kind) where kind
-    is "image" or "video". Raises MetaApiError on failure or type mismatch.
+    Returns (content, content_type, filename, kind) where kind is "image" or "video".
+    Raises MetaApiError on failure or type mismatch.
     """
+    import tempfile
+    import os
+    import gdown
+    import filetype
+    import httpx
+
     original_url = link.strip()
     url = normalize_drive_link(original_url)
-    async with httpx.AsyncClient(timeout=180, follow_redirects=True) as client:
+    
+    # Create a secure temporary file on disk
+    fd, temp_path = tempfile.mkstemp()
+    os.close(fd)
+    
+    try:
+        # Use gdown for Google Drive URLs (handles virus scan warnings automatically)
         if _is_google_drive_url(url):
-            resp = await _download_from_google_drive(client, url)
+            # Run gdown synchronously in an async executor to prevent blocking the event loop
+            import asyncio
+            loop = asyncio.get_running_loop()
+            try:
+                output_path = await loop.run_in_executor(None, lambda: gdown.download(url, temp_path, quiet=True, fuzzy=True))
+                if not output_path:
+                    raise Exception("gdown returned None")
+            except Exception as e:
+                print(f"[gdown warning] {e} -> Falling back to manual httpx download")
+                async with httpx.AsyncClient(timeout=180, follow_redirects=True) as client:
+                    resp = await _download_from_google_drive(client, url)
+                    if resp.status_code >= 400:
+                        raise MetaApiError(resp.status_code, {"error": {"message": f"Could not download file from Google Drive ({resp.status_code})."}})
+                    with open(temp_path, "wb") as f:
+                        f.write(resp.content)
         else:
-            resp = await client.get(url)
-    if resp.status_code >= 400:
-        raise MetaApiError(
-            resp.status_code,
-            {"error": {"message": f"Could not download file from link ({resp.status_code})."}},
-        )
+            # Standard httpx download for non-Drive URLs
+            async with httpx.AsyncClient(timeout=180, follow_redirects=True) as client:
+                resp = await client.get(url)
+                if resp.status_code >= 400:
+                    raise MetaApiError(resp.status_code, {"error": {"message": f"Could not download file from link ({resp.status_code})."}})
+                with open(temp_path, "wb") as f:
+                    f.write(resp.content)
 
-    content_type = resp.headers.get("content-type", "").split(";")[0].strip().lower()
-    if content_type in {"application/octet-stream", "binary/octet-stream", ""}:
-        guessed = _guess_content_type_from_url(original_url) or _guess_content_type_from_url(str(resp.url))
-        if guessed:
-            content_type = guessed
-
-    if not any(content_type.startswith(p) for p in allowed_prefixes):
-        wanted = " or ".join(p.rstrip("/") for p in allowed_prefixes)
-        extra = ""
-        if _is_google_drive_url(url):
-            body = (resp.text or "").lower() if content_type.startswith("text/html") else ""
-            if "quota exceeded" in body or "too many users have viewed or downloaded" in body:
-                extra = (
-                    " Google Drive reports this file is temporarily quota-limited. "
-                    "Wait and retry, or host the file on another direct URL."
-                )
-            elif "access denied" in body or "you need access" in body:
-                extra = (
-                    " Google Drive reports access denied. Verify the file is shared as "
-                    "'Anyone with the link' (Viewer)."
-                )
+        # 1. Byte-level file type validation (Magic Numbers)
+        kind_guess = filetype.guess(temp_path)
+        if kind_guess:
+            content_type = kind_guess.mime
+            ext = kind_guess.extension
+        else:
+            # Fallback if filetype cannot determine it (e.g., text/html)
+            with open(temp_path, "rb") as f:
+                header = f.read(2048)
+            if b"<html" in header.lower() or b"<!doctype html" in header.lower():
+                content_type = "text/html"
             else:
-                extra = (
-                    " Google Drive may be returning an HTML confirm/access page instead of the file. "
-                    "Ensure the file is shared as 'Anyone with the link' and retry."
-                )
-        raise MetaApiError(
-            400,
-            {"error": {"message": (
-                f"The link did not return {wanted} content (got '{content_type or 'unknown'}'). "
-                "If it's a Google Drive link, make sure sharing is set to "
-                f"'Anyone with the link' and that it points to the right file.{extra}"
-            )}},
-        )
-    kind = "video" if content_type.startswith("video/") else "image"
-    ext = content_type.split("/")[-1].replace("jpeg", "jpg").replace("quicktime", "mov")
-    return resp.content, content_type, f"creative.{ext}", kind
+                content_type = "application/octet-stream"
+            ext = "bin"
+
+        if not any(content_type.startswith(p) for p in allowed_prefixes):
+            wanted = " or ".join(p.rstrip("/") for p in allowed_prefixes)
+            raise MetaApiError(
+                400,
+                {"error": {"message": (
+                    f"The link did not return {wanted} content (got '{content_type}'). "
+                    "If it's a Google Drive link, make sure sharing is set to "
+                    "'Anyone with the link' and that it points to the right file."
+                )}},
+            )
+
+        kind = "video" if content_type.startswith("video/") else "image"
+        
+        # 2. Memory-Safe Reading
+        with open(temp_path, "rb") as f:
+            content_bytes = f.read()
+            
+        if not content_bytes:
+            raise MetaApiError(
+                400, 
+                {"error": {"message": "Downloaded file is empty (0 bytes). Google Drive may have blocked the download due to quota limits or the file is actually empty."}}
+            )
+            
+        # 3. Auto-compress huge images to prevent "Resized image is too large" Meta error
+        if kind == "image":
+            try:
+                import io
+                from PIL import Image
+                
+                img = Image.open(io.BytesIO(content_bytes))
+                if img.mode in ("RGBA", "P"):
+                    img = img.convert("RGB")
+                    
+                needs_save = False
+                if img.width > 1920 or img.height > 1920:
+                    img.thumbnail((1920, 1920), Image.Resampling.LANCZOS)
+                    needs_save = True
+                elif len(content_bytes) > 2_000_000:
+                    needs_save = True
+                    
+                if needs_save:
+                    out = io.BytesIO()
+                    img.save(out, format="JPEG", quality=85, optimize=True)
+                    content_bytes = out.getvalue()
+                    content_type = "image/jpeg"
+                    ext = "jpg"
+            except Exception as e:
+                print(f"[Image Optimization Warning] Failed to compress image: {e}")
+                
+        return content_bytes, content_type, f"creative.{ext}", kind
+        
+    finally:
+        # Guaranteed Disk Cleanup
+        if os.path.exists(temp_path):
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
 
 
 async def download_image(link: str) -> tuple[bytes, str, str]:
@@ -207,7 +327,9 @@ class MetaApiError(Exception):
         message = payload
         if isinstance(payload, dict):
             err = payload.get("error", {})
-            message = err.get("message") or err.get("error_user_msg") or str(payload)
+            message = err.get("message") or err.get("error_user_msg")
+            if not message:
+                message = f"HTTP {status_code}: {payload}"
         super().__init__(str(message))
 
 
@@ -228,16 +350,9 @@ class MetaClient:
         data: Optional[dict] = None,
         files: Optional[dict] = None,
         timeout: float | httpx.Timeout = 60,
+        skip_rate_limit: bool = False,
     ) -> Any:
-        """Send a request to the Meta Graph API.
-
-        Wraps the raw HTTP call in:
-          1. ``limiter.wait_if_needed()`` — proactive throttle when usage is high
-          2. Header parsing after every response, so future calls slow down
-             before Meta starts rejecting us
-          3. Retry with exponential backoff + jitter when Meta returns a
-             rate-limit error (HTTP 429/503, code 4/17/32/613, or BUC limit)
-        """
+        """Send a request to the Meta Graph API."""
         url = f"{self.settings.graph_base}/{path.lstrip('/')}"
         base_params = dict(params or {})
         if self.access_token and "access_token" not in base_params:
@@ -245,8 +360,12 @@ class MetaClient:
 
         last_error: Optional[MetaApiError] = None
 
-        for attempt in range(RATE_LIMIT_MAX_RETRIES + 1):
-            await limiter.wait_if_needed()
+        # For UI critical requests, we don't want to retry or sleep if we are heavily throttled.
+        max_retries = 0 if skip_rate_limit else RATE_LIMIT_MAX_RETRIES
+
+        for attempt in range(max_retries + 1):
+            if not skip_rate_limit:
+                await limiter.wait_if_needed()
 
             try:
                 async with httpx.AsyncClient(timeout=timeout) as client:
@@ -363,27 +482,27 @@ class MetaClient:
         return await self._request("GET", "me", params={"fields": "id,name"})
 
     # ------------------------------------------------------------------ #
-    # accounts & pages
+    # discovery
     # ------------------------------------------------------------------ #
     async def list_ad_accounts(self) -> list[dict]:
-        result = await self._request(
-            "GET",
-            "me/adaccounts",
-            params={
-                "fields": "id,account_id,name,account_status,currency,"
-                "timezone_name,business{id,name}",
-                "limit": 200,
-            },
+        """Fetch ad accounts accessible to the user."""
+        res = await self._request(
+            "GET", 
+            "me/adaccounts", 
+            params={"fields": "id,account_id,name,account_status,currency,timezone_name,business{name}", "limit": 100},
+            skip_rate_limit=True
         )
-        return result.get("data", [])
+        return res.get("data", [])
 
     async def list_pages(self) -> list[dict]:
-        result = await self._request(
-            "GET",
-            "me/accounts",
-            params={"fields": "id,name,access_token", "limit": 200},
+        """Fetch Facebook Pages accessible to the user."""
+        res = await self._request(
+            "GET", 
+            "me/accounts", 
+            params={"fields": "id,name", "limit": 100},
+            skip_rate_limit=True
         )
-        return result.get("data", [])
+        return res.get("data", [])
 
     async def list_campaigns(self, ad_account_id: str) -> list[dict]:
         act = _normalize_account(ad_account_id)
@@ -420,16 +539,64 @@ class MetaClient:
     async def upload_video(
         self, ad_account_id: str, filename: str, content: bytes, content_type: str
     ) -> dict:
-        """Upload a video. Returns the Graph response containing the video ``id``.
+        """Upload a video using Meta's Resumable Chunked Upload API to prevent 413 Payload Too Large errors.
+        Returns the Graph response containing the video ``id``.
         Note: Meta processes videos asynchronously, so the id is usable only
         after ``wait_for_video`` reports it ready."""
         act = _normalize_account(ad_account_id)
-        return await self._request(
+        file_size = len(content)
+
+        # 1. START PHASE
+        start_resp = await self._request(
             "POST",
             f"{act}/advideos",
-            files={"source": (filename, content, content_type)},
-            timeout=httpx.Timeout(connect=30.0, read=120.0, write=600.0, pool=60.0),
+            data={
+                "upload_phase": "start",
+                "file_size": file_size,
+            }
         )
+        upload_session_id = start_resp.get("upload_session_id")
+        video_id = start_resp.get("video_id")
+        
+        if not upload_session_id or not video_id:
+            raise MetaApiError(500, {"error": {"message": f"Meta Resumable Upload Start Phase failed. {start_resp}"}})
+
+        # 2. TRANSFER PHASE
+        start_offset = int(start_resp.get("start_offset", 0))
+        end_offset = int(start_resp.get("end_offset", file_size))
+        
+        while start_offset < file_size:
+            chunk = content[start_offset:end_offset]
+            
+            transfer_resp = await self._request(
+                "POST",
+                f"{act}/advideos",
+                data={
+                    "upload_phase": "transfer",
+                    "upload_session_id": upload_session_id,
+                    "start_offset": start_offset,
+                },
+                files={
+                    "video_file_chunk": (filename, chunk, content_type)
+                },
+                timeout=httpx.Timeout(connect=30.0, read=120.0, write=600.0, pool=60.0),
+            )
+            
+            start_offset = int(transfer_resp.get("start_offset", end_offset))
+            # If Meta doesn't specify end_offset, default to transferring the rest of the file
+            end_offset = int(transfer_resp.get("end_offset", file_size))
+
+        # 3. FINISH PHASE
+        finish_resp = await self._request(
+            "POST",
+            f"{act}/advideos",
+            data={
+                "upload_phase": "finish",
+                "upload_session_id": upload_session_id,
+            }
+        )
+        
+        return {"id": video_id, "success": finish_resp.get("success"), "raw": finish_resp}
 
     async def get_video_status(self, video_id: str) -> str:
         """Return the video processing status: 'ready', 'processing', or 'error'."""
@@ -437,13 +604,12 @@ class MetaClient:
         return (result.get("status") or {}).get("video_status", "processing")
 
     async def wait_for_video(
-        self, video_id: str, *, max_wait_seconds: int = 120
+        self, video_id: str, *, max_wait_seconds: int = 300
     ) -> None:
         """Poll until the uploaded video finishes processing.
 
-        Uses progressive backoff (5s, 5s, 10s, 15s, …) so a long-encoding
-        video doesn't burn through the rate-limit budget. ``_request`` itself
-        also throttles when usage gets high.
+        Uses an highly optimized progressive backoff (15s, 30s, 60s...) to
+        prevent burning through Meta's API rate limits on long videos.
         """
         waited = 0
         attempt = 0
@@ -453,11 +619,13 @@ class MetaClient:
                 return
             if status == "error":
                 raise MetaApiError(502, {"error": {"message": "Meta failed to process the video."}})
-            # 5, 5, 10, 15, 20, 20… capped at 20.
-            interval = min(20, 5 * max(1, attempt))
+            
+            # Optimized backoff: 15s, 30s, 60s... capped at 60s.
+            interval = min(60, 15 * (2 ** attempt))
             await asyncio.sleep(interval)
             waited += interval
             attempt += 1
+            
         raise MetaApiError(
             504,
             {"error": {"message": (
@@ -665,6 +833,12 @@ class MetaClient:
             data={"name": name, "object_story_spec": json.dumps(object_story_spec)},
         )
 
+    async def get_ad_account_pixels(self, ad_account_id: str) -> list[dict]:
+        """Fetch pixels associated with an ad account."""
+        act = _normalize_account(ad_account_id)
+        res = await self._request("GET", f"{act}/adspixels", params={"fields": "id,name"})
+        return res.get("data", [])
+
     async def create_ad(
         self,
         ad_account_id: str,
@@ -672,20 +846,26 @@ class MetaClient:
         adset_id: str,
         creative_id: str,
         status: str = "PAUSED",
+        pixel_id: Optional[str] = None,
     ) -> dict:
         import json
 
         act = _normalize_account(ad_account_id)
-        return await self._request(
-            "POST",
-            f"{act}/ads",
-            data={
-                "name": name,
-                "adset_id": adset_id,
-                "creative": json.dumps({"creative_id": creative_id}),
-                "status": status,
-            },
-        )
+        data = {
+            "name": name,
+            "adset_id": adset_id,
+            "creative": json.dumps({"creative_id": creative_id}),
+            "status": status,
+        }
+        if pixel_id:
+            data["tracking_specs"] = json.dumps([
+                {
+                    "action.type": ["offsite_conversion"],
+                    "fb_pixel": [pixel_id]
+                }
+            ])
+            
+        return await self._request("POST", f"{act}/ads", data=data)
 
 
 def _normalize_account(ad_account_id: str) -> str:

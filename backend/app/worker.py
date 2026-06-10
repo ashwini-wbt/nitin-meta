@@ -47,10 +47,22 @@ async def process_job(job_id: int):
             live_status=payload_data.get("live_status", "Paused"),
             call_to_action_type=payload_data.get("call_to_action_type") or None,
             media_links=payload_data.get("media_links") or [],
+            fallback_pixel_id=payload_data.get("fallback_pixel_id"),
         )
         
+        # Fetch the user's latest access token
+        from .db.models import OAuthSession
+        user_session = (await db.execute(
+            select(OAuthSession)
+            .where(OAuthSession.user_id == user_id)
+            .order_by(OAuthSession.created_at.desc())
+            .limit(1)
+        )).scalar_one_or_none()
+        
+        access_token = user_session.access_token if user_session else None
+        
         # Dummy session object for the upload_campaign function
-        dummy_session = Session(session_id="background_worker", user_id=user_id)
+        dummy_session = Session(session_id="background_worker", user_id=user_id, access_token=access_token)
         
     try:
         # Call the existing upload logic
@@ -68,7 +80,24 @@ async def process_job(job_id: int):
             await db.commit()
             
     except HTTPException as exc:
-        # The upload_campaign throws HTTPException with dict details on Meta errors
+        # Check if it's an Application Rate Limit / OAuthException
+        err_msg = str(exc.detail).lower()
+        if "request limit reached" in err_msg or "rate limit" in err_msg or "error code 4" in err_msg:
+            print(f"[Worker] Rate limit hit. Requeueing Job {job_id} for later.")
+            async with async_session_factory()() as db:
+                await db.execute(
+                    update(UploadJob).where(UploadJob.id == job_id).values(
+                        status="pending",
+                        error_log=None,
+                        stage=None
+                    )
+                )
+                await db.commit()
+            # Force this specific worker to sleep an extra 2 minutes before polling again
+            await asyncio.sleep(120)
+            return
+
+        # Regular Meta errors
         async with async_session_factory()() as db:
             await db.execute(
                 update(UploadJob).where(UploadJob.id == job_id).values(
@@ -125,12 +154,26 @@ async def worker_loop(worker_id: int):
             print(f"[Worker {worker_id}] Critical error in loop: {exc}")
             await asyncio.sleep(5)
 
+_active_workers = []
+
 async def start_workers():
     """Start the pool of workers as background asyncio tasks."""
-    settings = get_settings()
-    if not settings.is_configured:
-        return
-        
+    
+    # 1. Rescue any jobs stuck in 'uploading' from a previous crash/restart
+    try:
+        async with async_session_factory()() as db:
+            await db.execute(
+                update(UploadJob)
+                .where(UploadJob.status == "uploading")
+                .values(status="pending", stage="recovered_from_crash")
+            )
+            await db.commit()
+        print("Recovered any stuck uploading jobs to pending.")
+    except Exception as e:
+        print(f"Error recovering stuck jobs: {e}")
+
+    # 2. Start worker loop and prevent GC killing them
     for i in range(WORKER_COUNT):
-        asyncio.create_task(worker_loop(i))
+        task = asyncio.create_task(worker_loop(i))
+        _active_workers.append(task)
         print(f"Started Background Worker {i}")

@@ -49,6 +49,6 @@ async def extract_folder_links(folder_url: str) -> list[str]:
             mime = f.get("mimeType", "")
             if mime.startswith("image/") or mime.startswith("video/"):
                 file_id = f["id"]
-                links.append(f"https://www.googleapis.com/drive/v3/files/{file_id}?alt=media&key={api_key}")
+                links.append(f"https://drive.google.com/uc?export=download&id={file_id}")
                 
         return links

@@ -127,6 +127,22 @@ async def preview_route(
         adset_name=route["adset_name"],
     )
 
+_pixel_cache: dict[str, str] = {}
+
+async def _get_pixel_id(client, ad_account_id: str) -> str | None:
+    if ad_account_id in _pixel_cache:
+        return _pixel_cache[ad_account_id]
+    try:
+        pixels = await client.get_ad_account_pixels(ad_account_id)
+        if pixels:
+            pid = pixels[0]["id"]
+            _pixel_cache[ad_account_id] = pid
+            return pid
+    except Exception as e:
+        print(f"Failed to fetch pixel for {ad_account_id}: {e}")
+    
+    _pixel_cache[ad_account_id] = None
+    return None
 
 @router.post("/upload-campaign", response_model=UploadResult)
 async def upload_campaign(
@@ -135,6 +151,9 @@ async def upload_campaign(
 ):
     client = MetaClient(session.access_token)
     acct = payload.ad_account_id
+
+    # ----- 0. Get Tracking Pixel (Cached or Fallback) -----
+    pixel_id = await _get_pixel_id(client, acct) or payload.fallback_pixel_id
 
     # ----- 1. Resolve campaign+adset+page from the calendar by date -----
     route = await _resolve_route(session, acct, payload.date)
@@ -164,9 +183,13 @@ async def upload_campaign(
             raise HTTPException(status_code=400, detail=str(e))
 
     if not links:
-        raise HTTPException(status_code=400, detail="No valid media links found.")
+        if payload.file_drive_link:
+            links = [payload.file_drive_link]
 
-    if len(links) == 1:
+    if not links:
+        raise HTTPException(status_code=400, detail="No media links provided.")
+
+    if fmt in {"image", "video"}:
         # SINGLE MEDIA
         try:
             content, ct, fn, _ = await download_media(links[0], ("image/", "video/"))
@@ -211,7 +234,7 @@ async def upload_campaign(
             try:
                 content, ct, fn, _ = await download_media(link, ("image/", "video/"))
             except MetaApiError as exc:
-                _raise_stage_error(exc, stage="media_download", function_name="download_media")
+                _raise_stage_error(exc, stage="media_download", function_name="media_download")
                 
             if ct.startswith("video/"):
                 try:
@@ -300,6 +323,7 @@ async def upload_campaign(
             adset_id=adset_id,
             creative_id=creative_id,
             status=status,
+            pixel_id=pixel_id,
         )
     except MetaApiError as exc:
         _raise_stage_error(
@@ -368,4 +392,23 @@ async def get_bulk_upload_status(
     status_data = await store.get_batch_status(batch_id)
     if not status_data:
         raise HTTPException(status_code=404, detail="Batch not found")
+        
+    from ..rate_limit import limiter
+    status_data["rate_limit"] = limiter.snapshot()
+    
     return status_data
+
+@router.delete("/upload-campaign/bulk/queue")
+async def clear_bulk_upload_queue():
+    """Production Admin Endpoint: Clear all stuck or pending jobs in the queue."""
+    from sqlalchemy import delete
+    from app.db.base import async_session_factory
+    from app.db.models import UploadJob
+    
+    async with async_session_factory()() as db:
+        result = await db.execute(
+            delete(UploadJob).where(UploadJob.status == "pending")
+        )
+        await db.commit()
+        
+    return {"message": f"Successfully cleared {result.rowcount} pending jobs from the queue."}
