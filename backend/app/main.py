@@ -10,10 +10,21 @@ from .routers import accounts, auth, setup, upload
 
 settings = get_settings()
 
+from contextlib import asynccontextmanager
+from .worker import start_workers
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # Start the background workers when FastAPI starts
+    await start_workers()
+    yield
+    # Cleanup logic (if any) goes here
+
 app = FastAPI(
     title="Meta Ads Automation API",
     description="Authenticate with a Meta Business account and upload campaigns / creatives.",
     version="0.1.0",
+    lifespan=lifespan,
 )
 
 app.add_middleware(

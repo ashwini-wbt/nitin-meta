@@ -40,10 +40,16 @@ def normalize_drive_link(link: str) -> str:
     Any other URL is returned unchanged (treated as a direct image URL).
     """
     link = link.strip()
+    if "www.googleapis.com" in link:
+        return link
+        
     m = re.search(r"/file/d/([A-Za-z0-9_-]+)", link)
     if not m:
         m = re.search(r"[?&]id=([A-Za-z0-9_-]+)", link)
     if m:
+        api_key = get_settings().google_drive_api_key
+        if api_key:
+            return f"https://www.googleapis.com/drive/v3/files/{m.group(1)}?alt=media&key={api_key}"
         return f"https://drive.google.com/uc?export=download&id={m.group(1)}"
     return link
 
@@ -611,7 +617,8 @@ class MetaClient:
         page_id: str,
         message: str,
         link: str,
-        image_hashes: list[str],
+        image_hashes: Optional[list[str]] = None,
+        video_data_list: Optional[list[dict[str, str]]] = None,
         headline: Optional[str] = None,
         description: Optional[str] = None,
         call_to_action_type: Optional[str] = None,
@@ -620,18 +627,29 @@ class MetaClient:
 
         act = _normalize_account(ad_account_id)
         child_attachments: list[dict[str, Any]] = []
-        for h in image_hashes:
-            card: dict[str, Any] = {"link": link, "image_hash": h}
-            if headline:
-                card["name"] = headline
-            if description:
-                card["description"] = description
-            if call_to_action_type:
-                card["call_to_action"] = {
-                    "type": call_to_action_type,
-                    "value": {"link": link},
+        
+        if video_data_list:
+            for vdata in video_data_list:
+                card: dict[str, Any] = {
+                    "link": link,
+                    "video_id": vdata["id"],
+                    "picture": vdata["picture"]
                 }
-            child_attachments.append(card)
+                if headline: card["name"] = headline
+                if description: card["description"] = description
+                if call_to_action_type:
+                    card["call_to_action"] = {"type": call_to_action_type, "value": {"link": link}}
+                child_attachments.append(card)
+                
+        if image_hashes:
+            for h in image_hashes:
+                card: dict[str, Any] = {"link": link, "image_hash": h}
+                if headline: card["name"] = headline
+                if description: card["description"] = description
+                if call_to_action_type:
+                    card["call_to_action"] = {"type": call_to_action_type, "value": {"link": link}}
+                child_attachments.append(card)
+
 
         link_data: dict[str, Any] = {
             "message": message,

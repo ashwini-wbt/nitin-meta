@@ -542,3 +542,63 @@ async def add_upload(
         )
         db.add(row)
         await db.commit()
+
+import uuid
+
+async def create_upload_batch(user_id: str, ad_account_id: str, payload: list) -> str:
+    batch_id = str(uuid.uuid4())
+    async with async_session_factory()() as db:
+        from .db.models import UploadBatch, UploadJob
+        await upsert_user(user_id, _db=db)
+        
+        batch = UploadBatch(
+            batch_id=batch_id,
+            user_id=user_id,
+            ad_account_id=ad_account_id,
+            total_count=len(payload),
+            status="pending"
+        )
+        db.add(batch)
+        
+        for record in payload:
+            job = UploadJob(
+                batch_id=batch_id,
+                payload=record,
+                status="pending"
+            )
+            db.add(job)
+            
+        await db.commit()
+    return batch_id
+
+async def get_batch_status(batch_id: str) -> Optional[dict]:
+    async with async_session_factory()() as db:
+        from .db.models import UploadBatch, UploadJob
+        batch = (await db.execute(
+            select(UploadBatch).where(UploadBatch.batch_id == batch_id)
+        )).scalar_one_or_none()
+        
+        if not batch:
+            return None
+            
+        jobs = (await db.execute(
+            select(UploadJob).where(UploadJob.batch_id == batch_id).order_by(UploadJob.id)
+        )).scalars().all()
+        
+        return {
+            "batch_id": batch.batch_id,
+            "status": batch.status,
+            "total_count": batch.total_count,
+            "created_at": batch.created_at.isoformat(timespec="seconds") if batch.created_at else None,
+            "jobs": [
+                {
+                    "id": j.id,
+                    "status": j.status,
+                    "stage": j.stage,
+                    "error_log": j.error_log,
+                    "payload": j.payload,
+                    "updated_at": j.updated_at.isoformat(timespec="seconds") if j.updated_at else None,
+                }
+                for j in jobs
+            ]
+        }

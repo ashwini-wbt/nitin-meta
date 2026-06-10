@@ -212,3 +212,24 @@ class AdUpload(Base):
     )
 
     user: Mapped[MetaUser] = relationship(back_populates="uploads")
+
+class UploadBatch(Base):
+    __tablename__ = "upload_batches"
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    batch_id: Mapped[str] = mapped_column(String(36), index=True, nullable=False, unique=True)
+    user_id: Mapped[Optional[str]] = mapped_column(String(100), index=True)
+    ad_account_id: Mapped[Optional[str]] = mapped_column(String(100))
+    status: Mapped[str] = mapped_column(String(50), default="pending")
+    total_count: Mapped[int] = mapped_column(default=0)
+    created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+class UploadJob(Base):
+    __tablename__ = "upload_jobs"
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    batch_id: Mapped[str] = mapped_column(String(36), ForeignKey("upload_batches.batch_id"), index=True, nullable=False)
+    status: Mapped[str] = mapped_column(String(50), default="pending")
+    stage: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    error_log: Mapped[Optional[dict]] = mapped_column(JSONB, nullable=True)
+    payload: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
