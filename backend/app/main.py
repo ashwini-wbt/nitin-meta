@@ -34,9 +34,10 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=[
         settings.frontend_url, 
-        "https://nitin-meta.vercel.app"
+        "https://nitin-meta.vercel.app",
+        "https://nitin-meta-jt17tmj47-ashwini-wbts-projects.vercel.app"
     ],
-    allow_origin_regex=r"https://.*\.vercel\.app",
+    allow_origin_regex=r"https://.*vercel\.app",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
