@@ -12,7 +12,9 @@ from .routers.upload import upload_campaign
 from .models import CampaignUploadRequest
 from .config import get_settings
 
-WORKER_COUNT = 3
+# Maximum number of concurrent upload workers
+# Kept low (2) to prevent Google Drive from throwing 'text/html' rate limit errors
+WORKER_COUNT = 2
 
 async def process_job(job_id: int):
     """Fetch the job, execute the upload, and record the result."""
@@ -127,11 +129,12 @@ async def worker_loop(worker_id: int):
             
             # Use a transaction to safely pick exactly 1 pending job
             async with async_session_factory()() as db:
-                # Find oldest pending job
+                # Find oldest pending job, and lock the row to prevent other workers from grabbing the exact same job
                 job = (await db.execute(
                     select(UploadJob)
                     .where(UploadJob.status == "pending")
                     .order_by(UploadJob.created_at.asc())
+                    .with_for_update(skip_locked=True)
                     .limit(1)
                 )).scalar_one_or_none()
                 

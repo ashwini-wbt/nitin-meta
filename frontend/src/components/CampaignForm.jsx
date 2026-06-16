@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useState, useRef } from "react";
 import { api } from "../api";
 import * as XLSX from "xlsx";
 
@@ -66,6 +66,10 @@ export default function CampaignForm({ account }) {
   const [rateLimit, setRateLimit] = useState(null);
   const [batchId, setBatchId] = useState(null);
   const [uploadStateIndex, setUploadStateIndex] = useState(0);
+  
+  // Timer states for avg upload time
+  const [avgUploadTime, setAvgUploadTime] = useState(null);
+  const uploadTimers = useRef({});
 
   const [fallbackPixelId, setFallbackPixelId] = useState(() => localStorage.getItem("fallback_pixel_id") || "");
   const handleFallbackPixelChange = (e) => {
@@ -129,17 +133,35 @@ export default function CampaignForm({ account }) {
             const job = data.jobs[i];
             if (!job) return ad;
             
+            const currentStatus = job.status === 'uploading' ? 'Uploading...' : 
+                      job.status === 'done' ? 'Done' : 
+                      job.status === 'error' ? 'Error' : 'Pending';
+            
+            // Time tracking logic
+            if (currentStatus === 'Uploading...' && !uploadTimers.current[i]) {
+                uploadTimers.current[i] = { start: Date.now() };
+            } else if ((currentStatus === 'Done' || currentStatus === 'Error') && uploadTimers.current[i] && !uploadTimers.current[i].end) {
+                uploadTimers.current[i].end = Date.now();
+                uploadTimers.current[i].duration = uploadTimers.current[i].end - uploadTimers.current[i].start;
+            }
+
             return {
               ...ad,
-              status: job.status === 'uploading' ? 'Uploading...' : 
-                      job.status === 'done' ? 'Done' : 
-                      job.status === 'error' ? 'Error' : 'Pending',
+              status: currentStatus,
               error: job.error_log ? job.error_log.message || "Failed" : null,
               metaError: job.error_log?.meta_error || null,
               stage: job.stage || null
             };
           });
         });
+
+        // Calculate and update average upload time
+        const completed = Object.values(uploadTimers.current).filter(t => t.duration);
+        if (completed.length > 0) {
+            const total = completed.reduce((sum, t) => sum + t.duration, 0);
+            const avgMs = total / completed.length;
+            setAvgUploadTime(Math.round(avgMs / 1000));
+        }
 
         const allDone = data.jobs.every(j => j.status === 'done' || j.status === 'error');
         if (allDone) {
@@ -257,6 +279,8 @@ export default function CampaignForm({ account }) {
   const startBulkUpload = async () => {
     if (bulkQueue.length === 0) return;
     setBulkUploading(true);
+    setAvgUploadTime(null);
+    uploadTimers.current = {};
     
     const payload = bulkQueue.map(ad => ({
       ad_name: ad.ad_name,
@@ -560,21 +584,35 @@ export default function CampaignForm({ account }) {
           <div className="card" style={{ flex: '2 1 500px' }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>
               <h2>Live Upload Tracker</h2>
-              {rateLimit && (
-                <div style={{
-                  padding: '4px 8px', 
-                  borderRadius: '4px', 
-                  fontSize: '0.85em',
-                  fontWeight: 'bold',
-                  backgroundColor: rateLimit.forced_wait_seconds > 0 ? '#ffcccc' : 
-                                   rateLimit.app_score >= 85 ? '#fff3cd' : '#d4edda',
-                  color: rateLimit.forced_wait_seconds > 0 ? '#cc0000' : 
-                         rateLimit.app_score >= 85 ? '#856404' : '#155724',
-                }}>
-                  Meta API: {rateLimit.app_score}% 
-                  {rateLimit.forced_wait_seconds > 0 && ` (Paused: ${Math.ceil(rateLimit.forced_wait_seconds)}s)`}
-                </div>
-              )}
+              <div style={{ display: 'flex', gap: '10px', alignItems: 'center' }}>
+                {avgUploadTime !== null && avgUploadTime > 0 && (
+                  <div style={{
+                    padding: '4px 8px', 
+                    borderRadius: '4px', 
+                    fontSize: '0.85em',
+                    fontWeight: 'bold',
+                    backgroundColor: '#e2e3e5',
+                    color: '#383d41',
+                  }}>
+                    ⏱️ Avg Time: {avgUploadTime}s
+                  </div>
+                )}
+                {rateLimit && (
+                  <div style={{
+                    padding: '4px 8px', 
+                    borderRadius: '4px', 
+                    fontSize: '0.85em',
+                    fontWeight: 'bold',
+                    backgroundColor: rateLimit.forced_wait_seconds > 0 ? '#ffcccc' : 
+                                     rateLimit.app_score >= 85 ? '#fff3cd' : '#d4edda',
+                    color: rateLimit.forced_wait_seconds > 0 ? '#cc0000' : 
+                           rateLimit.app_score >= 85 ? '#856404' : '#155724',
+                  }}>
+                    Meta API: {rateLimit.app_score}% 
+                    {rateLimit.forced_wait_seconds > 0 && ` (Paused: ${Math.ceil(rateLimit.forced_wait_seconds)}s)`}
+                  </div>
+                )}
+              </div>
             </div>
 
             {bulkQueue.length > 0 && (

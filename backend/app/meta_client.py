@@ -215,11 +215,19 @@ async def download_media(
     try:
         # Use gdown for Google Drive URLs (handles virus scan warnings automatically)
         if _is_google_drive_url(url):
-            # Run gdown synchronously in an async executor to prevent blocking the event loop
+            # Stagger downloads to avoid triggering Google Drive's aggressive bot-detection rate limits
             import asyncio
+            import random
+            await asyncio.sleep(random.uniform(0.5, 3.0))
+            
+            # Run gdown synchronously in an async executor to prevent blocking the event loop
             loop = asyncio.get_running_loop()
             try:
-                output_path = await loop.run_in_executor(None, lambda: gdown.download(url, temp_path, quiet=True, fuzzy=True))
+                # Add a strict 5-minute timeout to prevent gdown from hanging the worker permanently
+                output_path = await asyncio.wait_for(
+                    loop.run_in_executor(None, lambda: gdown.download(url, temp_path, quiet=True, fuzzy=True)),
+                    timeout=300.0
+                )
                 if not output_path:
                     raise Exception("gdown returned None")
             except Exception as e:
@@ -562,8 +570,10 @@ class MetaClient:
             raise MetaApiError(500, {"error": {"message": f"Meta Resumable Upload Start Phase failed. {start_resp}"}})
 
         # 2. TRANSFER PHASE
+        # Reduced to 8MB to prevent Meta throwing "Please reduce the amount of data" error on heavy files
+        CHUNK_SIZE = 8 * 1024 * 1024
         start_offset = int(start_resp.get("start_offset", 0))
-        end_offset = int(start_resp.get("end_offset", file_size))
+        end_offset = min(file_size, start_offset + CHUNK_SIZE)
         
         while start_offset < file_size:
             chunk = content[start_offset:end_offset]
@@ -583,8 +593,8 @@ class MetaClient:
             )
             
             start_offset = int(transfer_resp.get("start_offset", end_offset))
-            # If Meta doesn't specify end_offset, default to transferring the rest of the file
-            end_offset = int(transfer_resp.get("end_offset", file_size))
+            # Force massive chunks for maximum upload speed
+            end_offset = min(file_size, start_offset + CHUNK_SIZE)
 
         # 3. FINISH PHASE
         finish_resp = await self._request(
