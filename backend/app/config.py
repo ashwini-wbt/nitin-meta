@@ -1,5 +1,6 @@
 """Application configuration loaded from environment / .env file."""
 from functools import lru_cache
+from typing import Optional
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -16,6 +17,7 @@ class Settings(BaseSettings):
         "ads_management,ads_read,business_management,"
         "pages_show_list,pages_read_engagement"
     )
+    google_drive_api_key: Optional[str] = None
     session_secret: str = "change-me-to-a-long-random-string"
     # Postgres / Supabase connection string. Accepts either the standard
     # `postgresql://...` URL (we'll swap in the asyncpg driver automatically)

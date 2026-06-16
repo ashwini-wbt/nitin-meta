@@ -70,4 +70,17 @@ export const api = {
       credentials: "include",
     }).then(handle);
   },
+  
+  startBulkUpload: (adAccountId, payload) =>
+    fetch(`/api/upload-campaign/bulk?ad_account_id=${encodeURIComponent(adAccountId)}`, {
+      method: "POST",
+      credentials: "include",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }).then(handle),
+
+  getBulkStatus: (batchId) =>
+    fetch(`/api/upload-campaign/bulk/${encodeURIComponent(batchId)}`, {
+      credentials: "include",
+    }).then(handle),
 };

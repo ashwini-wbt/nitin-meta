@@ -15,12 +15,14 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 
 from ..deps import require_auth
 from ..meta_client import MetaApiError, MetaClient, download_media
+from ..drive_utils import extract_folder_links
 from ..models import (
     CampaignUploadRequest,
     UploadPreview,
     UploadRecord,
     UploadResult,
 )
+from typing import List
 from .. import store
 from ..store import Session
 
@@ -125,6 +127,22 @@ async def preview_route(
         adset_name=route["adset_name"],
     )
 
+_pixel_cache: dict[str, str] = {}
+
+async def _get_pixel_id(client, ad_account_id: str) -> str | None:
+    if ad_account_id in _pixel_cache:
+        return _pixel_cache[ad_account_id]
+    try:
+        pixels = await client.get_ad_account_pixels(ad_account_id)
+        if pixels:
+            pid = pixels[0]["id"]
+            _pixel_cache[ad_account_id] = pid
+            return pid
+    except Exception as e:
+        print(f"Failed to fetch pixel for {ad_account_id}: {e}")
+    
+    _pixel_cache[ad_account_id] = None
+    return None
 
 @router.post("/upload-campaign", response_model=UploadResult)
 async def upload_campaign(
@@ -133,6 +151,9 @@ async def upload_campaign(
 ):
     client = MetaClient(session.access_token)
     acct = payload.ad_account_id
+
+    # ----- 0. Get Tracking Pixel (Cached or Fallback) -----
+    pixel_id = await _get_pixel_id(client, acct) or payload.fallback_pixel_id
 
     # ----- 1. Resolve campaign+adset+page from the calendar by date -----
     route = await _resolve_route(session, acct, payload.date)
@@ -150,74 +171,101 @@ async def upload_campaign(
     video_id = None
     thumbnail_url = None
     image_hashes: list[str] = []
+    video_data_list: list[dict[str, str]] = []
 
-    if fmt == "image":
+    links = payload.media_links
+    
+    # Check if the user pasted a single drive folder link
+    if len(links) == 1 and ("drive.google.com" in links[0] and ("folder" in links[0] or "id=" in links[0])):
         try:
-            content, ct, fn, _ = await download_media(payload.file_drive_link, ("image/",))
+            links = await extract_folder_links(links[0])
+        except Exception as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+    if not links:
+        if payload.file_drive_link:
+            links = [payload.file_drive_link]
+
+    if not links:
+        raise HTTPException(status_code=400, detail="No media links provided.")
+
+    if fmt in {"image", "video"}:
+        # SINGLE MEDIA
+        try:
+            content, ct, fn, _ = await download_media(links[0], ("image/", "video/"))
         except MetaApiError as exc:
             _raise_stage_error(exc, stage="media_download", function_name="download_media")
-        try:
-            img = await client.upload_image(acct, fn, content, ct)
-        except MetaApiError as exc:
-            _raise_stage_error(exc, stage="media_upload", function_name="upload_image")
-        image_hash = img.get("hash")
-        if not image_hash:
-            raise HTTPException(status_code=502, detail="Meta did not return an image hash.")
-
-    elif fmt == "video":
-        try:
-            content, ct, fn, _ = await download_media(payload.file_drive_link, ("video/",))
-        except MetaApiError as exc:
-            _raise_stage_error(exc, stage="media_download", function_name="download_media")
-        try:
-            vid = await client.upload_video(acct, fn, content, ct)
-        except MetaApiError as exc:
-            _raise_stage_error(exc, stage="media_upload", function_name="upload_video")
-        video_id = vid.get("id")
-        if not video_id:
-            raise HTTPException(status_code=502, detail="Meta did not return a video id.")
-        try:
-            await client.wait_for_video(video_id)
-        except MetaApiError as exc:
-            _raise_stage_error(exc, stage="video_processing", function_name="wait_for_video")
-        try:
-            thumbnail_url = await client.get_video_thumbnail_url(video_id)
-        except MetaApiError as exc:
-            _raise_stage_error(exc, stage="thumbnail_fetch", function_name="get_video_thumbnail_url")
-        if not thumbnail_url:
-            raise HTTPException(
-                status_code=502,
-                detail="Video processed but no thumbnail was available yet.",
-            )
-
-    else:  # carousel
-        links = payload.media_links
-        if len(links) < CAROUSEL_MIN_CARDS:
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    f"Carousel needs at least {CAROUSEL_MIN_CARDS} image links. "
-                    "Put one link per line (or comma-separated) in File Drive Link."
-                ),
-            )
-        if len(links) > CAROUSEL_MAX_CARDS:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Carousel supports at most {CAROUSEL_MAX_CARDS} cards.",
-            )
-        for link in links:
+            
+        if ct.startswith("video/"):
+            fmt = "video"
             try:
-                content, ct, fn, _ = await download_media(link, ("image/",))
+                vid = await client.upload_video(acct, fn, content, ct)
             except MetaApiError as exc:
-                _raise_stage_error(exc, stage="media_download", function_name="download_media")
+                _raise_stage_error(exc, stage="media_upload", function_name="upload_video")
+            video_id = vid.get("id")
+            if not video_id:
+                raise HTTPException(status_code=502, detail="Meta did not return a video id.")
+            try:
+                await client.wait_for_video(video_id)
+            except MetaApiError as exc:
+                _raise_stage_error(exc, stage="video_processing", function_name="wait_for_video")
+            try:
+                thumbnail_url = await client.get_video_thumbnail_url(video_id)
+            except MetaApiError as exc:
+                _raise_stage_error(exc, stage="thumbnail_fetch", function_name="get_video_thumbnail_url")
+            if not thumbnail_url:
+                raise HTTPException(status_code=502, detail="Video processed but no thumbnail was available.")
+        else:
+            fmt = "image"
             try:
                 img = await client.upload_image(acct, fn, content, ct)
             except MetaApiError as exc:
                 _raise_stage_error(exc, stage="media_upload", function_name="upload_image")
-            h = img.get("hash")
-            if not h:
+            image_hash = img.get("hash")
+            if not image_hash:
                 raise HTTPException(status_code=502, detail="Meta did not return an image hash.")
-            image_hashes.append(h)
+                
+    else:  # CAROUSEL
+        fmt = "carousel"
+        if len(links) > CAROUSEL_MAX_CARDS:
+            raise HTTPException(status_code=400, detail=f"Carousel supports at most {CAROUSEL_MAX_CARDS} cards.")
+            
+        for link in links:
+            try:
+                content, ct, fn, _ = await download_media(link, ("image/", "video/"))
+            except MetaApiError as exc:
+                _raise_stage_error(exc, stage="media_download", function_name="media_download")
+                
+            if ct.startswith("video/"):
+                try:
+                    vid = await client.upload_video(acct, fn, content, ct)
+                except MetaApiError as exc:
+                    _raise_stage_error(exc, stage="media_upload", function_name="upload_video")
+                video_id_h = vid.get("id")
+                if not video_id_h:
+                    raise HTTPException(status_code=502, detail="Meta did not return a video id.")
+                try:
+                    await client.wait_for_video(video_id_h)
+                except MetaApiError as exc:
+                    _raise_stage_error(exc, stage="video_processing", function_name="wait_for_video")
+                    
+                try:
+                    thumb = await client.get_video_thumbnail_url(video_id_h)
+                except MetaApiError as exc:
+                    _raise_stage_error(exc, stage="thumbnail_fetch", function_name="get_video_thumbnail_url")
+                if not thumb:
+                    raise HTTPException(status_code=502, detail="Video processed but no thumbnail was available.")
+                    
+                video_data_list.append({"id": video_id_h, "picture": thumb})
+            else:
+                try:
+                    img = await client.upload_image(acct, fn, content, ct)
+                except MetaApiError as exc:
+                    _raise_stage_error(exc, stage="media_upload", function_name="upload_image")
+                h = img.get("hash")
+                if not h:
+                    raise HTTPException(status_code=502, detail="Meta did not return an image hash.")
+                image_hashes.append(h)
 
     # ----- 3. Creative (depends on format) -----
     creative_name = f"{payload.ad_name} — Creative"
@@ -258,7 +306,8 @@ async def upload_campaign(
                 page_id=page_id,
                 message=payload.primary_text,
                 link=payload.landing_page_url,
-                image_hashes=image_hashes,
+                image_hashes=image_hashes if image_hashes else None,
+                video_data_list=video_data_list if video_data_list else None,
                 headline=payload.headline,
                 call_to_action_type=payload.call_to_action_type,
             )
@@ -274,6 +323,7 @@ async def upload_campaign(
             adset_id=adset_id,
             creative_id=creative_id,
             status=status,
+            pixel_id=pixel_id,
         )
     except MetaApiError as exc:
         _raise_stage_error(
@@ -314,3 +364,51 @@ async def upload_campaign(
         ),
         record=record,
     )
+
+@router.post("/upload-campaign/bulk")
+async def upload_campaign_bulk(
+    ad_account_id: str,
+    payloads: List[dict],
+    session: store.Session = Depends(require_auth)
+):
+    """Queue a batch of ads for background uploading."""
+    if not payloads:
+        raise HTTPException(status_code=400, detail="Empty bulk payload")
+        
+    batch_id = await store.create_upload_batch(
+        user_id=session.user_id,
+        ad_account_id=ad_account_id,
+        payload=payloads
+    )
+    
+    return {"status": "queued", "batch_id": batch_id, "count": len(payloads)}
+
+@router.get("/upload-campaign/bulk/{batch_id}")
+async def get_bulk_upload_status(
+    batch_id: str,
+    session: store.Session = Depends(require_auth)
+):
+    """Check the status of a bulk upload batch."""
+    status_data = await store.get_batch_status(batch_id)
+    if not status_data:
+        raise HTTPException(status_code=404, detail="Batch not found")
+        
+    from ..rate_limit import limiter
+    status_data["rate_limit"] = limiter.snapshot()
+    
+    return status_data
+
+@router.delete("/upload-campaign/bulk/queue")
+async def clear_bulk_upload_queue():
+    """Production Admin Endpoint: Clear all stuck or pending jobs in the queue."""
+    from sqlalchemy import delete
+    from app.db.base import async_session_factory
+    from app.db.models import UploadJob
+    
+    async with async_session_factory()() as db:
+        result = await db.execute(
+            delete(UploadJob).where(UploadJob.status == "pending")
+        )
+        await db.commit()
+        
+    return {"message": f"Successfully cleared {result.rowcount} pending jobs from the queue."}

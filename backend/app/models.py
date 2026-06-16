@@ -2,9 +2,9 @@
 from __future__ import annotations
 
 import re
-from typing import Optional, Literal
+from typing import Optional, Literal, Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 # --------------------------------------------------------------------------- #
@@ -106,6 +106,17 @@ class CampaignUploadRequest(BaseModel):
     file_drive_link: str
     live_status: str = "Paused"  # Paused -> PAUSED, Live -> ACTIVE
     call_to_action_type: Optional[str] = "LEARN_MORE"
+    fallback_pixel_id: Optional[str] = None
+
+    @field_validator("date", mode="before")
+    @classmethod
+    def coerce_date(cls, v: Any) -> str:
+        if isinstance(v, (float, int)):
+            # Convert Excel serial date to YYYY-MM-DD
+            import datetime
+            dt = datetime.datetime(1899, 12, 30) + datetime.timedelta(days=float(v))
+            return dt.strftime("%Y-%m-%d")
+        return str(v)
 
     @property
     def meta_status(self) -> str:

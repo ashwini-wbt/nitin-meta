@@ -99,16 +99,33 @@ class RateLimitState:
 
 
 class RateLimiter:
-    """Process-wide async rate-limit coordinator for the Meta Graph API."""
+    """Process-wide async rate-limit coordinator for the Meta Graph API.
+    
+    PRODUCTION-LEVEL SAFEGUARD:
+    To prevent Meta from throwing `(#4) Application request limit reached`,
+    we mathematically prevent the workers from hitting 100% API usage.
+    
+    1. The Sensor: Reads `x-app-usage` headers from Meta to get our current limit %.
+    2. The Engine (Staircase Brakes):
+       - 0% to 40%: Full Speed (0s delay)
+       - 60%: Minor Brake (2s delay per request)
+       - 75%: Moderate Brake (10s delay per request)
+       - 85%: Heavy Brake (30s delay per request)
+       - 92%: Critical Brake (2 minutes of deep sleep)
+       - 96%: Emergency Freeze (5 minutes of deep sleep)
+    3. The Safety Net: `worker.py` catches any stray Rate Limit errors and intelligently
+       re-queues the job back to "Pending" and sleeps for 2 minutes instead of failing.
+    """
 
     # Thresholds → sleep before next call.
-    # Tuned conservatively; tweak if your app has different traffic shape.
+    # Production-level aggressive pacing to guarantee we NEVER hit 100%.
     _STAIRS = [
-        (50, 0.0),
-        (75, 0.5),
-        (85, 2.0),
-        (95, 5.0),
-        (100, 15.0),
+        (40, 0.0),
+        (60, 2.0),
+        (75, 10.0),
+        (85, 30.0),   # At 85%, throttle down to 1 request per 30 seconds
+        (92, 120.0),  # At 92%, pause for 2 full minutes to let Meta cool down
+        (96, 300.0),  # At 96%, enter emergency deep sleep for 5 minutes
     ]
 
     def __init__(self) -> None:
@@ -193,10 +210,10 @@ class RateLimiter:
     async def wait_if_needed(self) -> None:
         """Sleep before issuing the next request based on observed usage."""
         # Honor any explicit "wait until" Meta gave us, capped so we don't
-        # stall the whole backend on a single rogue header.
+        # stall the whole backend for more than 5 minutes.
         wait = self.state.forced_wait_until - time.time()
         if wait > 0:
-            await asyncio.sleep(min(wait, 30.0))
+            await asyncio.sleep(min(wait, 300.0))
 
         suggested = self._suggested_sleep()
         if suggested > 0:
