@@ -1,12 +1,15 @@
 """FastAPI entrypoint for the Meta Ads automation backend."""
 from __future__ import annotations
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Depends
 from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from .config import get_settings
 from .rate_limit import limiter as rate_limiter
 from .routers import accounts, auth, setup, upload
+from .db.base import get_db_session
 
 settings = get_settings()
 
@@ -42,8 +45,18 @@ app.include_router(upload.router)
 
 
 @app.get("/api/health")
-def health() -> dict:
-    return {"status": "ok", "meta_configured": settings.is_configured}
+async def health(db: AsyncSession = Depends(get_db_session)) -> dict:
+    try:
+        await db.execute(text("SELECT 1"))
+        db_status = "ok"
+    except Exception as e:
+        db_status = f"error: {str(e)}"
+        
+    return {
+        "status": "ok", 
+        "meta_configured": settings.is_configured,
+        "db_status": db_status
+    }
 
 
 @app.get("/api/rate-limit")
